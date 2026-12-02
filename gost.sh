@@ -2,10 +2,11 @@
 Green_font_prefix="\033[32m" && Red_font_prefix="\033[31m" && Green_background_prefix="\033[42;37m" && Font_color_suffix="\033[0m"
 Info="${Green_font_prefix}[信息]${Font_color_suffix}"
 Error="${Red_font_prefix}[错误]${Font_color_suffix}"
-shell_version="1.1.1"
+shell_version="1.1.2"
 ct_new_ver="2.11.5" # 2.x 不再跟随官方更新
 gost_conf_path="/etc/gost/config.json"
 raw_conf_path="/etc/gost/rawconf"
+ipv4_dns_path="/etc/gost/ipv4-dns.txt"
 function checknew() {
   checknew=$(gost -V 2>&1 | awk '{print $2}')
   # check_new_ver
@@ -102,8 +103,8 @@ function Install_ct() {
     mv gost-linux-"$bit"-"$ct_new_ver" gost
     mv gost /usr/bin/gost
     chmod -R 777 /usr/bin/gost
-    wget --no-check-certificate https://mirror.ghproxy.com/https://raw.githubusercontent.com/qqrrooty/EZgost/main/gost.service && chmod -R 777 gost.service && mv gost.service /usr/lib/systemd/system
-    mkdir /etc/gost && wget --no-check-certificate https://mirror.ghproxy.com/https://raw.githubusercontent.com/qqrrooty/EZgost/main/config.json && mv config.json /etc/gost && chmod -R 777 /etc/gost
+    wget --no-check-certificate https://mirror.ghproxy.com/https://raw.githubusercontent.com/loadinghtml/EZgost/main/gost.service && chmod -R 777 gost.service && mv gost.service /usr/lib/systemd/system
+    mkdir /etc/gost && wget --no-check-certificate https://mirror.ghproxy.com/https://raw.githubusercontent.com/loadinghtml/EZgost/main/config.json && mv config.json /etc/gost && chmod -R 777 /etc/gost
   else
     rm -rf gost-linux-"$bit"-"$ct_new_ver".gz
     wget --no-check-certificate https://github.com/ginuerzh/gost/releases/download/v"$ct_new_ver"/gost-linux-"$bit"-"$ct_new_ver".gz
@@ -111,8 +112,8 @@ function Install_ct() {
     mv gost-linux-"$bit"-"$ct_new_ver" gost
     mv gost /usr/bin/gost
     chmod -R 777 /usr/bin/gost
-    wget --no-check-certificate https://raw.githubusercontent.com/qqrrooty/EZgost/main/gost.service && chmod -R 777 gost.service && mv gost.service /usr/lib/systemd/system
-    mkdir /etc/gost && wget --no-check-certificate https://raw.githubusercontent.com/qqrrooty/EZgost/main/config.json && mv config.json /etc/gost && chmod -R 777 /etc/gost
+    wget --no-check-certificate https://raw.githubusercontent.com/loadinghtml/EZgost/main/gost.service && chmod -R 777 gost.service && mv gost.service /usr/lib/systemd/system
+    mkdir /etc/gost && wget --no-check-certificate https://raw.githubusercontent.com/loadinghtml/EZgost/main/config.json && mv config.json /etc/gost && chmod -R 777 /etc/gost
   fi
 
   systemctl enable gost && systemctl restart gost
@@ -147,11 +148,14 @@ function Stop_ct() {
   echo "已停止"
 }
 function Restart_ct() {
-  rm -rf /etc/gost/config.json
+  rm -f -- "$gost_conf_path"
   confstart
   writeconf
   conflast
-  systemctl restart gost
+  if ! systemctl restart gost; then
+    echo "gost 重启失败，请执行 journalctl -u gost -n 30 --no-pager 检查日志"
+    return 1
+  fi
   echo "已重读配置并重启"
 }
 function read_protocol() {
@@ -584,6 +588,96 @@ function proxy() {
     exit
   fi
 }
+function proxy_service_node() {
+  local scheme="$1" port="$d_port" query="" item
+  local -a params=()
+  if [ -s "$ipv4_dns_path" ]; then
+    if [[ "$port" == *\?* ]]; then
+      query="${port#*\?}"
+      port="${port%%\?*}"
+      IFS='&' read -r -a params <<< "$query"
+    fi
+    query=""
+    for item in "${params[@]}"; do
+      case "$item" in dns=*|prefer=*|'') continue ;; esac
+      query="${query:+$query&}$item"
+    done
+    query="${query:+$query&}dns=$ipv4_dns_path&prefer=ipv4"
+    port="$port?$query"
+  fi
+  printf '        "%s://%s:%s@:%s"\n' "$scheme" "$d_ip" "$s_port" "$port" >> "$gost_conf_path"
+}
+
+function valid_ipv4_dns() {
+  local server="$1" host port octet
+  local -a octets=()
+  [[ "$server" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]{1,5})?$ ]] || return 1
+  host="${server%%:*}"
+  IFS='.' read -r -a octets <<< "$host"
+  for octet in "${octets[@]}"; do
+    ((10#$octet <= 255)) || return 1
+  done
+  if [[ "$server" == *:* ]]; then
+    port="${server##*:}"
+    ((10#$port > 0 && 10#$port <= 65535)) || return 1
+  fi
+}
+
+function configure_ipv4() {
+  check_root
+  if [ ! -d "$(dirname "$raw_conf_path")" ]; then
+    echo "请先安装 gost"
+    return 1
+  fi
+  if [ -s "$ipv4_dns_path" ]; then
+    echo "当前：IPv4 优先"
+  else
+    echo "当前：使用原有解析设置"
+  fi
+  echo "[1] 启用 IPv4 优先（应用于本机所有 SS/SOCKS5/HTTP 代理规则）"
+  echo "[2] 关闭全局 IPv4 优先，恢复规则原有解析设置"
+  echo "说明：IPv4 优先不等于禁止 IPv6；上游代理的最终出口由上游决定。"
+  local choice servers server temp
+  local -a dns_servers=()
+  read -r -p "请选择 [1-2]: " choice
+  case "$choice" in
+  1)
+    read -r -p "请输入可用的 IPv4 DNS，多个用逗号分隔，可带端口 [1.1.1.1,8.8.8.8]: " servers
+    servers="${servers:-1.1.1.1,8.8.8.8}"
+    if [[ "$servers" == ,* || "$servers" == *, || "$servers" == *,,* ]]; then
+      echo "DNS 列表不能包含空项"
+      return 1
+    fi
+    IFS=',' read -r -a dns_servers <<< "$servers"
+    for server in "${dns_servers[@]}"; do
+      if ! valid_ipv4_dns "$server"; then
+        echo "DNS 格式错误，请填写 IPv4 地址或 IPv4:端口"
+        return 1
+      fi
+    done
+    temp=$(mktemp "${ipv4_dns_path}.XXXXXX") || return 1
+    if ! printf '%s\n' 'prefer ipv4' "${dns_servers[@]}" > "$temp" ||
+       ! chmod 644 "$temp" || ! mv -f -- "$temp" "$ipv4_dns_path"; then
+      rm -f -- "$temp"
+      echo "保存 DNS 设置失败"
+      return 1
+    fi
+    ;;
+  2)
+    rm -f -- "$ipv4_dns_path" || return 1
+    ;;
+  *)
+    echo "输入错误，设置未修改"
+    return 1
+    ;;
+  esac
+  if [ -s "$raw_conf_path" ]; then
+    Restart_ct || return 1
+  else
+    echo "设置已保存，新增代理规则时生效"
+  fi
+}
+
 function method() {
   if [ $i -eq 1 ]; then
     if [ "$is_encrypt" == "nonencrypt" ]; then
@@ -658,11 +752,11 @@ function method() {
         echo "        \"relay+wss://:$s_port/$d_ip:$d_port\"" >>$gost_conf_path
       fi
     elif [ "$is_encrypt" == "ss" ]; then
-      echo "        \"ss://$d_ip:$s_port@:$d_port\"" >>$gost_conf_path
+      proxy_service_node ss
     elif [ "$is_encrypt" == "socks" ]; then
-      echo "        \"socks5://$d_ip:$s_port@:$d_port\"" >>$gost_conf_path
+      proxy_service_node socks5
     elif [ "$is_encrypt" == "http" ]; then
-      echo "        \"http://$d_ip:$s_port@:$d_port\"" >>$gost_conf_path
+      proxy_service_node http
     else
       echo "config error"
     fi
@@ -739,11 +833,11 @@ function method() {
         echo "        		  \"relay+wss://:$s_port/$d_ip:$d_port\"" >>$gost_conf_path
       fi
     elif [ "$is_encrypt" == "ss" ]; then
-      echo "        \"ss://$d_ip:$s_port@:$d_port\"" >>$gost_conf_path
+      proxy_service_node ss
     elif [ "$is_encrypt" == "socks" ]; then
-      echo "        \"socks5://$d_ip:$s_port@:$d_port\"" >>$gost_conf_path
+      proxy_service_node socks5
     elif [ "$is_encrypt" == "http" ]; then
-      echo "        \"http://$d_ip:$s_port@:$d_port\"" >>$gost_conf_path
+      proxy_service_node http
     else
       echo "config error"
     fi
@@ -873,14 +967,14 @@ cron_restart() {
 }
 
 update_sh() {
-  ol_version=$(curl -L -s --connect-timeout 5 https://raw.githubusercontent.com/qqrrooty/EZgost/main/gost.sh | grep "shell_version=" | head -1 | awk -F '=|"' '{print $3}')
+  ol_version=$(curl -L -s --connect-timeout 5 https://raw.githubusercontent.com/loadinghtml/EZgost/main/gost.sh | grep "shell_version=" | head -1 | awk -F '=|"' '{print $3}')
   if [ -n "$ol_version" ]; then
     if [[ "$shell_version" != "$ol_version" ]]; then
       echo -e "存在新版本，是否更新 [Y/N]?"
       read -r update_confirm
       case $update_confirm in
       [yY][eE][sS] | [yY])
-        wget -N --no-check-certificate https://raw.githubusercontent.com/qqrrooty/EZgost/main/gost.sh
+        wget -N --no-check-certificate https://raw.githubusercontent.com/loadinghtml/EZgost/main/gost.sh
         echo -e "更新完成"
         exit 0
         ;;
@@ -918,8 +1012,9 @@ echo && echo -e "                 gost 一键安装配置脚本"${Red_font_prefi
 ————————————
  ${Green_font_prefix}10.${Font_color_suffix} gost定时重启配置
  ${Green_font_prefix}11.${Font_color_suffix} 自定义TLS证书配置
+ ${Green_font_prefix}12.${Font_color_suffix} IPv4 优先设置（代理服务）
 ————————————" && echo
-read -e -p " 请输入数字 [1-9]:" num
+read -e -p " 请输入数字 [1-12]:" num
 case "$num" in
 1)
   Install_ct
@@ -974,7 +1069,10 @@ case "$num" in
 11)
   cert
   ;;
+12)
+  configure_ipv4
+  ;;
 *)
-  echo "请输入正确数字 [1-9]"
+  echo "请输入正确数字 [1-12]"
   ;;
 esac
